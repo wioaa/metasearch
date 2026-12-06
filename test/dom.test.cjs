@@ -8,12 +8,16 @@ const ok = [];
 const bad = [];
 const t = (name, cond, extra = '') => (cond ? ok : bad).push(name + (extra ? ' → ' + extra : ''));
 
-function boot(url, html = '<body></body>', before) {
+// seed：先写进 localStorage 的配置。默认 { scope: 'all' } —— 2.4.0 起默认档位是「新站点先问」，
+// 而下面这些断言测的是"有搜索词就弹"的老行为，用 all 档位等价于老用户升级后的状态。
+// 传 seed: null 表示"全新安装"，用来测 ask / rules 那几条。
+function boot(url, html = '<body></body>', before, seed = { scope: 'all', scopeAsked: true }) {
   const dom = new JSDOM(`<!doctype html><html>${html}</html>`, { runScripts: 'outside-only', url });
   const win = dom.window;
   win.GM_getValue = (k, d) => { const v = win.localStorage.getItem(k); return v === null ? d : v; };
   win.GM_setValue = (k, v) => win.localStorage.setItem(k, v);
   win.GM_registerMenuCommand = () => {};
+  if (seed) win.localStorage.setItem('metasearch:cfg', JSON.stringify(seed));
   if (before) before(win);
   win.eval(code);
   const root = win.document.getElementById('metasearch-host').shadowRoot;
@@ -357,6 +361,130 @@ function boot(url, html = '<body></body>', before) {
   const hcfg = JSON.parse(hkz.win.localStorage.getItem('metasearch:cfg'));
   t('无修饰键的快捷键兜回默认', hcfg.hotkey === 'alt+s', hcfg.hotkey);
   t('兜回后输入框也同步', hkz.$('#hk').value === 'Alt+S', hkz.$('#hk').value);
+
+
+  /* ---------- 显示范围：默认白名单制（陌生站先问） ---------- */
+  // seed 传 null = 全新安装（不预置配置），此时默认档位是 ask
+  {
+    const b = boot('https://randomsite.example/search?q=hello', '<body></body>', null, null);
+    t('全新安装 · 陌生站出询问条而不是竖栏',
+      b.$('#ask').classList.contains('on') && !b.$('#bar').classList.contains('on'));
+    t('询问条显示的是域名', b.$('#askHost').textContent === 'randomsite.example', b.$('#askHost').textContent);
+    t('URL 带搜索词时能推出模板 → 勾选框可见', !b.$('#askEngRow').hidden);
+    t('推出来的模板就是当前地址换成 %s',
+      b.$('#askEngTip').textContent === 'randomsite.example/search?q=%s', b.$('#askEngTip').textContent);
+    t('询问条有两个动作', !!b.$('[data-a="askAdd"]') && !!b.$('[data-a="askNo"]'));
+    t('勾选后主按钮改口径', (() => {
+      const box = b.$('#askEng');
+      box.checked = true;
+      box.dispatchEvent(new b.win.Event('change', { bubbles: true }));
+      return b.$('#askAdd').textContent === '加入并做成引擎';
+    })(), b.$('#askAdd').textContent);
+
+    // 勾着引擎点「加入」：白名单 + 引擎表各加一条
+    b.$('[data-a="askAdd"]').click();
+    t('加入后竖栏出现', b.$('#bar').classList.contains('on'));
+    t('加入后询问条收起', !b.$('#ask').classList.contains('on'));
+    t('域名写进弹出列表',
+      JSON.parse(b.win.localStorage.getItem('metasearch:allow') || '[]').includes('randomsite.example'),
+      b.win.localStorage.getItem('metasearch:allow'));
+    t('同时把该站做成了一条引擎',
+      (JSON.parse(b.win.localStorage.getItem('metasearch:cfg')).engines || [])
+        .some(e => e.url === 'https://randomsite.example/search?q=%s'),
+      b.win.localStorage.getItem('metasearch:cfg').slice(0, 160));
+  }
+
+  /* ---------- 不在名单时：不弹；点「不用」写进黑名单 ---------- */
+  {
+    const b = boot('https://quiet.example/s?q=hello', '<body></body>', null, null);
+    b.$('[data-a="askNo"]').click();
+    t('点「不用」后询问条收起', !b.$('#ask').classList.contains('on'));
+    t('点「不用」写进不默认弹出',
+      JSON.parse(b.win.localStorage.getItem('metasearch:deny') || '[]').includes('quiet.example'),
+      b.win.localStorage.getItem('metasearch:deny'));
+
+    // 同一站再来一次：黑名单命中 → 什么都不出
+    const b2 = boot('https://quiet.example/s?q=hello', '<body></body>', win =>
+      win.localStorage.setItem('metasearch:deny', JSON.stringify(['quiet.example'])),
+      { scope: 'ask', scopeAsked: true });
+    t('黑名单里的站自动不弹', !b2.$('#bar').classList.contains('on') && !b2.$('#ask').classList.contains('on'));
+    b2.hit('s', { altKey: true });
+    t('但快捷键仍能把它叫出来', b2.$('#bar').classList.contains('on'));
+  }
+
+  /* ---------- 三档：仅名单内 / 所有网页 ---------- */
+  {
+    const b = boot('https://randomsite.example/s?q=hello', '<body></body>', null,
+      { scope: 'rules', scopeAsked: true });
+    t('仅名单内 · 陌生站什么都不出',
+      !b.$('#bar').classList.contains('on') && !b.$('#ask').classList.contains('on'));
+
+    const b2 = boot('https://cn.bing.com/search?q=hello', '<body></body>', null,
+      { scope: 'rules', scopeAsked: true });
+    t('仅名单内 · 引擎域名（bing.com）自动放行', b2.$('#bar').classList.contains('on'));
+
+    const b3 = boot('https://randomsite.example/s?q=hello', '<body></body>', null,
+      { scope: 'all', scopeAsked: true });
+    t('所有网页 · 陌生站直接出竖栏', b3.$('#bar').classList.contains('on'));
+  }
+
+  /* ---------- 推不出模板就不摆勾选框 ---------- */
+  {
+    // 页面上输入框有值、但 URL 没有参数、也没有 form
+    const b = boot('https://naked.example/list', '<body><input name="q" value="hello"></body>', null, null);
+    t('推不出模板时询问条照出', b.$('#ask').classList.contains('on'));
+    t('但勾选框整行收起', b.$('#askEngRow').hidden);
+    t('按钮口径退回默认', b.$('#askAdd').textContent === '加入弹出列表');
+  }
+
+  /* ---------- 页面 GET 表单可以作为搜索引擎 ---------- */
+  {
+    const b = boot('https://formsite.example/search', '<body><form action="/find" method="get"><input name="kw" value="hello"></form></body>', null, null);
+    t('GET 表单能推出模板', !b.$('#askEngRow').hidden);
+    t('模板是 action + 字段名', b.$('#askEngTip').textContent === 'formsite.example/find?kw=%s', b.$('#askEngTip').textContent);
+  }
+
+  /* ---------- 面板：三档 + 两张名单 ---------- */
+  {
+    const b = boot('https://randomsite.example/s?q=hello', '<body></body>', null, null);
+    b.$('[data-a="set"]').click();
+    t('面板有显示范围三档',
+      b.$$('#scopeRow .btn').map(x => x.dataset.v).join(',') === 'ask,all,rules',
+      b.$$('#scopeRow .btn').map(x => x.dataset.v).join(','));
+    t('默认高亮「新站点先问」', b.$('#scopeRow .btn.on').dataset.v === 'ask');
+    t('面板有弹出列表与不默认弹出两张框', !!b.$('#allowTa') && !!b.$('#denyTa'));
+    t('面板有「＋ 当前页」', !!b.$('[data-a="engHere"]'));
+
+    // 在名单框里写一条：失焦即生效，并且被归一化后回写
+    const ta = b.$('#allowTa');
+    ta.value = 'https://Foo.Example.com/path?q=%s\n# 注释\ncom\n*.bar.example';
+    ta.dispatchEvent(new b.win.Event('change', { bubbles: true }));
+    t('名单归一化：去协议/路径、通配保留、无点号拒收',
+      ta.value === 'foo.example.com\n*.bar.example', JSON.stringify(ta.value));
+    t('归一化后的名单落盘',
+      b.win.localStorage.getItem('metasearch:allow') === '["foo.example.com","*.bar.example"]',
+      b.win.localStorage.getItem('metasearch:allow'));
+
+    // 切到「仅名单内」：当前页不在名单 → 立刻收回
+    b.$('[data-a="scope"][data-v="rules"]').click();
+    t('切到仅名单内后当前页立刻收回', !b.$('#bar').classList.contains('on'));
+    t('档位落盘', JSON.parse(b.win.localStorage.getItem('metasearch:cfg')).scope === 'rules');
+  }
+
+  /* ---------- 导入整份配置不该顺手把显示范围重置 ---------- */
+  {
+    const b = boot('https://randomsite.example/s?q=hello', '<body></body>', null,
+      { scope: 'rules', scopeAsked: true });
+    b.$('#io').value = JSON.stringify({
+      hotkey: 'alt+s', openNew: false, w: 200, pos: { m: 'left', x: 0.5, y: 0.5 },
+      presets: [{ name: 'A', m: 'left', x: 0.5, y: 0.5, w: 200 }],
+      engines: [{ name: 'X', url: 'https://x.com/?q=%s' }],
+    });
+    b.$('[data-a="writeCfg"]').click();
+    t('导入不带 scope 的配置时保留原档位',
+      JSON.parse(b.win.localStorage.getItem('metasearch:cfg')).scope === 'rules',
+      b.win.localStorage.getItem('metasearch:cfg').slice(0, 120));
+  }
 
   console.log('PASS ' + ok.length);
   ok.forEach(n => console.log('  ✓ ' + n));

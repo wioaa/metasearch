@@ -2,8 +2,8 @@
 // @name         聚合搜索 MetaSearch
 // @name:en      MetaSearch - Quick Engine Switcher
 // @namespace    https://github.com/wioaa/metasearch
-// @version      2.3.2
-// @description  自动读取当前页面的搜索词（搜索框内容 / URL 参数），一键换成别的搜索引擎；竖栏可拖拽、靠边吸附，引擎按用途分组（通用/技术/社区/影音/学术/购物/图片）一点即换，竖栏 ☰ 可就地切组，可自建气泡分组并整套导入导出
+// @version      2.4.0
+// @description  自动读取当前页面的搜索词（搜索框内容 / URL 参数），一键换成别的搜索引擎；竖栏可拖拽、靠边吸附，引擎按用途分组；陌生站点先问一句要不要自动出现，还能顺手把该站做成一条搜索引擎
 // @description:en Grab the query already typed on the page and re-run it on another engine. A draggable side rail that snaps to edges.
 // @author       wioaa
 // @license      MIT
@@ -23,11 +23,19 @@
 
   /* ================= 配置 ================= */
   const KEY = 'metasearch:cfg';
+  // 名单单独两个 key：多标签各持一份 cfg 快照，整份回写会互相覆盖，
+  // 而名单是最容易丢的东西（在 A 页点「加入」、在 B 页改个宽度就没了）。
+  const KEY_ALLOW = 'metasearch:allow';
+  const KEY_DENY = 'metasearch:deny';
   const MODES = ['left', 'right', 'bottom', 'free'];
   const PNAME = { left: '贴左', right: '贴右', bottom: '贴底', free: '自由' };
   const DEFAULTS = {
     hotkey: 'alt+s',
     openNew: false,   // false = 本窗口刷新切换，true = 新标签页打开
+    // 显示范围：ask = 陌生站点先问一句「要不要加入弹出列表」（白名单制，默认）
+    //           all = 检测到搜索词就弹；rules = 只弹名单内的，不问
+    scope: 'ask',
+    scopeAsked: false,// 是否回答过 / 主动切过档位（旧默认值的迁移用）
     cats: false,      // 竖栏里是否展开「引擎分组」快捷切换
     w: 172,           // 竖栏宽度 px
     // 位置：m = left | right | bottom | free；x / y 是 0~1 的比例，换分辨率也不跑偏
@@ -111,6 +119,9 @@
   /* ================= 存储 ================= */
   const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
   let fresh = false;
+  let allow = [];        // 弹出列表（单独一个 key 存，见 KEY_ALLOW）
+  let deny = [];         // 不默认弹出（只挡自动弹出，手动唤出仍显示）
+  let hostCache = null;  // engineHosts() 的缓存，save() 里失效
 
   const clamp01 = (v, d) => { const n = Number(v); return isFinite(n) ? Math.min(1, Math.max(0, n)) : d; };
   const clampW = v => Math.min(420, Math.max(120, Math.round(Number(v) || 172)));
@@ -126,6 +137,8 @@
     if (!cfg.hotkey || !parseHotkey(cfg.hotkey).key) cfg.hotkey = DEFAULTS.hotkey;
     cfg.openNew = !!cfg.openNew;
     cfg.cats = !!cfg.cats;
+    cfg.scope = ['ask', 'all', 'rules'].includes(cfg.scope) ? cfg.scope : 'ask';
+    cfg.scopeAsked = cfg.scopeAsked === true;
     cfg.w = clampW(cfg.w);
     cfg.pos = {
       m: MODES.includes(cfg.pos && cfg.pos.m) ? cfg.pos.m : 'right',
@@ -155,18 +168,45 @@
       .filter(e => e.name && e.url);
   }
 
+  function rawGet(key) {
+    try { return hasGM ? GM_getValue(key, '') : localStorage.getItem(key) || ''; } catch (e) { return ''; }
+  }
+  function rawSet(key, text) {
+    try { hasGM ? GM_setValue(key, text) : localStorage.setItem(key, text); } catch (e) {}
+  }
+  // 名单按裸数组存；读的时候也认 JSON 字符串（导入旧配置可能写成那样）
+  function readRules(key) {
+    const raw = rawGet(key);
+    if (!raw) return [];
+    try {
+      const v = JSON.parse(raw);
+      return cleanRules(Array.isArray(v) ? v : []);
+    } catch (e) { return []; }
+  }
+  // 读-改-写：多标签同时改名单时不会互相覆盖（各自动的是最新那份）
+  function editRules(key, fn) {
+    const next = cleanRules(fn(readRules(key)));
+    rawSet(key, JSON.stringify(next));
+    if (key === KEY_ALLOW) allow = next; else deny = next;
+    return next;
+  }
+
   function load() {
     let raw = '';
     try { raw = hasGM ? GM_getValue(KEY, '') : localStorage.getItem(KEY) || ''; } catch (e) {}
     fresh = !raw;
     let got = {};
     try { got = raw ? JSON.parse(raw) : {}; } catch (e) {}
-    return normalize(got);
+    const c = normalize(got);
+    allow = readRules(KEY_ALLOW);
+    deny = readRules(KEY_DENY);
+    return c;
   }
 
   function save(c) {
     const s = JSON.stringify(c);
     try { hasGM ? GM_setValue(KEY, s) : localStorage.setItem(KEY, s); } catch (e) {}
+    hostCache = null;   // 引擎/分组变了，白名单里的域名要重算
   }
 
   /* ================= 样式 ================= */
@@ -210,6 +250,21 @@
 .mode:hover{background:#2a313c;border-color:#4a5462;color:#fff}
 .ic{width:21px;height:21px;flex:none;border:0;border-radius:7px;background:transparent;color:#8b929c;cursor:pointer;font-size:13px;line-height:1;padding:0;font-family:inherit}
 .ic:hover{background:#2a313c;color:#fff}
+/* 陌生站只问一句：不占竖栏的位置，回答完就消失 */
+.ask{position:fixed;left:0;top:0;z-index:2147483647;display:none;width:232px;padding:10px;border-radius:12px;border:1px solid #35507f;background:rgba(20,23,29,.96);box-shadow:0 12px 32px rgba(0,0,0,.45);font:12px/1.55 -apple-system,"Segoe UI",system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#cfd6df}
+.ask.on{display:block}
+.ask .askt{display:block;color:#9fb6da;font-size:11.5px;line-height:1.55}
+.ask b{display:block;margin:3px 0 8px;font-size:13px;color:#fff;word-break:break-all}
+.ask .row{gap:6px;margin-top:0}
+.ask .btn{padding:4px 10px;font-size:11.5px}
+.askchk{display:flex;align-items:flex-start;gap:7px;margin:0 0 8px;padding:7px 8px;border-radius:8px;border:1px solid #2b3a54;background:#1a2231;color:#dfe5ee;font-size:12px;line-height:1.5;cursor:pointer;user-select:none}
+.askchk[hidden]{display:none}
+.askchk input{margin:2px 0 0;flex:none;cursor:pointer}
+.askchk span{flex:1;min-width:0}
+.askchk em{display:block;margin-top:2px;font-style:normal;color:#93a4bf;font-size:11px;word-break:break-all}
+.askchk:hover{border-color:#3d5a86;background:#1d2739}
+.scopenote{font-size:11px;color:#7c848f;line-height:1.6;margin:5px 0 0}
+#allowTa,#denyTa{height:56px}
 .panel{position:fixed;left:0;top:0;z-index:2147483647;display:none;width:min(408px,calc(100vw - 24px));max-height:min(82vh,780px);overflow-y:auto;background:#15171c;border:1px solid #2a2e36;border-radius:13px;padding:13px;box-shadow:0 18px 50px rgba(0,0,0,.55);font:13px/1.6 -apple-system,"Segoe UI",system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#e6e8eb}
 .panel.on{display:block}
 .panel::-webkit-scrollbar{width:8px}
@@ -275,8 +330,34 @@
     <button class="ic" data-a="hide" title="收起（Alt+S 再唤出）">✕</button>
   </div>
 </div>
+<div class="ask" id="ask">
+  <span class="askt">以后在这个站搜东西时，要自动出现聚合搜索吗？</span>
+  <b id="askHost"></b>
+  <label class="askchk" id="askEngRow" hidden title="把当前这个站的搜索地址记成一条引擎，以后可以直接在竖栏里选它">
+    <input type="checkbox" id="askEng">
+    <span>顺便做成搜索引擎<em id="askEngTip"></em></span>
+  </label>
+  <div class="row">
+    <button class="btn sm pri" id="askAdd" data-a="askAdd">加入弹出列表</button>
+    <button class="btn sm" data-a="askNo">不用</button>
+  </div>
+</div>
 <div class="panel" id="panel">
-  <div class="lbl"><span>位置</span></div>
+  <div class="lbl"><span>显示范围</span><span class="tip" style="margin:0">手动唤出不受限制</span></div>
+  <div class="row" style="margin-top:0" id="scopeRow">
+    <button class="btn sm on" data-a="scope" data-v="ask" title="遇到没见过的站点先问一句，加入后才自动弹">新站点先问</button>
+    <button class="btn sm" data-a="scope" data-v="all" title="任何检测到搜索词的网页都自动弹出">所有网页</button>
+    <button class="btn sm" data-a="scope" data-v="rules" title="只弹名单内的站点，不问">仅名单内</button>
+  </div>
+  <div class="scopenote" id="scopeNote"></div>
+
+  <div class="lbl" style="margin-top:10px"><span>弹出列表</span><span class="tip" style="margin:0">一行一个，支持 *.example.com</span></div>
+  <textarea id="allowTa" spellcheck="false" placeholder="example.com"></textarea>
+  <div class="lbl" style="margin-top:8px"><span>不默认弹出</span><span class="tip" style="margin:0">点过「不用」的站进这里；只挡自动弹出</span></div>
+  <textarea id="denyTa" spellcheck="false" placeholder="mail.google.com"></textarea>
+  <div class="tip" id="ruleHint"></div>
+
+  <div class="lbl" style="margin-top:12px"><span>位置</span></div>
   <div class="row" style="margin-top:0" id="posRow">
     <button class="btn sm" data-a="pos" data-m="left">贴左</button>
     <button class="btn sm" data-a="pos" data-m="right">贴右</button>
@@ -293,7 +374,7 @@
   <div class="lbl" style="margin-top:12px"><span>引擎分组</span><button class="btn sm" data-a="addgroup" title="把当前引擎列表存成一组">＋ 存当前</button></div>
   <div class="bubs" id="groups"></div>
 
-  <div class="lbl" style="margin-top:12px"><span>搜索引擎</span><span class="tip" style="margin:0">名称 | URL，%s = 搜索词</span></div>
+  <div class="lbl" style="margin-top:12px"><span>搜索引擎</span><span class="tip" style="margin:0;flex:1;text-align:right;min-width:0">名称 | URL，%s = 搜索词</span><button class="btn sm" data-a="engHere" title="把当前网页的搜索地址记成一条引擎，加进这个列表">＋ 当前页</button></div>
   <textarea id="ta" spellcheck="false" placeholder="百度 | https://www.baidu.com/s?wd=%s"></textarea>
 
   <div class="lbl" style="margin-top:12px"><span>快捷键</span><span class="tip" style="margin:0">点输入框后按组合键</span></div>
@@ -361,6 +442,164 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const px = (el, k) => parseFloat(el.style[k]) || 0;
 
+  /* ================= 显示范围：判定（纯函数） =================
+     只认域名，不做正则；不含点号的写法直接丢弃 —— "com" 一条手误就能全站放行。
+     `*.a.com` = 含主域 + 所有子域；中文域名先转 punycode 再比，否则和 location.hostname 永远对不上。 */
+  function normRule(text) {
+    let s = String(text == null ? '' : text).trim().toLowerCase();
+    if (!s || s[0] === '#') return '';
+    const cut = s.search(/[\s#]/);            // 行尾注释 / 空格后的说明一律丢掉
+    if (cut > -1) s = s.slice(0, cut);
+    if (!s) return '';
+
+    let wild = false;
+    s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, '');   // 去协议
+    s = s.replace(/^\/+/, '');
+    const slash = s.indexOf('/');
+    if (slash > -1) s = s.slice(0, slash);          // 去路径
+    s = s.replace(/:\d+$/, '');                     // 去端口
+    s = s.replace(/^www\./, '').replace(/\.+$/, '');
+    if (!s) return '';
+
+    if (/^\*\./.test(s)) { wild = true; s = s.slice(2); }   // 通配前缀要在去协议之后判
+    s = s.replace(/\.+$/, '');
+    if (!s) return '';
+
+    if (/[^\x00-\x7f]/.test(s)) {
+      try { s = new URL('http://' + s).hostname; } catch (e) { return ''; }
+    }
+    if (!/^[a-z0-9.-]+$/.test(s)) return '';
+    if (s[0] === '.' || s.includes('..')) return '';
+    if (!s.includes('.') && s !== 'localhost') return '';
+    return (wild ? '*.' : '') + s;
+  }
+
+  function cleanRules(list) {
+    const out = [], seen = new Set();
+    (Array.isArray(list) ? list : []).forEach(x => {
+      const r = normRule(x);
+      if (r && !seen.has(r)) { seen.add(r); out.push(r); }
+    });
+    return out.slice(0, 200);
+  }
+
+  // 只认点边界：a.com 不该匹配 nota.com
+  function matchHost(host, rule) {
+    const h = String(host || '').toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+    if (!h || !rule) return false;
+    if (rule.slice(0, 2) === '*.') {
+      const base = rule.slice(2);
+      return h === base || h.endsWith('.' + base);
+    }
+    return h === rule || h.endsWith('.' + rule);
+  }
+
+  function hitAny(list, host) {
+    if (!Array.isArray(list)) return false;
+    for (let i = 0; i < list.length; i++) if (list[i] && matchHost(host, list[i])) return true;
+    return false;
+  }
+
+  // 自动弹出该给什么反应：'show' 出竖栏 / 'ask' 只问一句 / 'hide' 什么都不出
+  function scopeDecide(opt) {
+    const o = opt || {};
+    const host = String(o.host || '').toLowerCase().replace(/^www\./, '');
+    const scope = o.scope === 'rules' || o.scope === 'all' ? o.scope : 'ask';
+    if (!host) return scope === 'all' ? 'show' : 'hide';      // file:// 之类没有域名
+    if (hitAny(o.deny, host)) return 'hide';                  // 黑名单先判
+    if (scope === 'all') return 'show';
+    if (hitAny(o.allow, host) || hitAny(o.engineHosts, host)) return 'show';
+    return scope === 'ask' ? 'ask' : 'hide';
+  }
+
+  /* ================= 「顺便做成搜索引擎」的推导（纯函数） ================= */
+  const GUESS_DROP = ['p', 'page', 'pn', 'paged', 'start', 'offset', 'begin', 'num', 'count', 'rows'];
+  const HOLE = '__MSQ__';   // URLSearchParams 会编码 %，但不动下划线
+
+  function guessHole(u, key) {
+    const sp = new URLSearchParams(u.search);
+    sp.set(key, HOLE);
+    for (const d of GUESS_DROP) if (d !== key) sp.delete(d);
+    u.search = sp.toString();
+    return u.toString().replace(HOLE, '%s');
+  }
+
+  // 地址栏里已经带着搜索词：把承载它的那个参数换成 %s，其余参数保留
+  function guessFromUrl(href, q) {
+    q = String(q || '').trim();
+    if (!href || !q) return '';
+    let u;
+    try { u = new URL(href); } catch (e) { return ''; }
+    if (!/^https?:$/.test(u.protocol)) return '';
+
+    for (const k of PKEYS) if ((u.searchParams.get(k) || '') === q) return guessHole(u, k);
+
+    const i = u.hash.indexOf('?');     // SPA 把参数放在 hash 里
+    if (i > -1) {
+      const prefix = u.hash.slice(0, i);
+      const sp = new URLSearchParams(u.hash.slice(i + 1));
+      for (const k of PKEYS) {
+        if ((sp.get(k) || '') !== q) continue;
+        sp.set(k, HOLE);
+        for (const d of GUESS_DROP) if (d !== k) sp.delete(d);
+        u.hash = prefix + '?' + sp.toString();
+        return u.toString().replace(HOLE, '%s');
+      }
+    }
+    return '';
+  }
+
+  // 页面上的 GET 搜索表单：action + 字段名拼模板
+  function guessFromForm(action, method, field, base) {
+    const m = String(method || 'get').toLowerCase();
+    if (m !== 'get' && m !== '') return '';
+    const f = String(field || '').trim();
+    if (!f) return '';
+    let u;
+    try { u = new URL(String(action || '').trim() || String(base || ''), base || undefined); } catch (e) { return ''; }
+    if (!/^https?:$/.test(u.protocol)) return '';
+    const sp = new URLSearchParams(u.search);
+    sp.set(f, HOLE);
+    u.search = sp.toString();
+    u.hash = '';
+    return u.toString().replace(HOLE, '%s');
+  }
+
+  // 往引擎表里塞一条：同址不重复加，同名不同址补序号
+  function addEngineItem(list, item) {
+    const arr = (Array.isArray(list) ? list : []).map(e => ({ name: String(e && e.name || ''), url: String(e && e.url || '') }));
+    const url = String(item && item.url || '');
+    if (!url) return { added: false, list: arr, name: '' };
+    if (arr.some(e => e.url === url)) return { added: false, list: arr, name: '' };
+    const base = String(item.name || '').trim() || '当前站点';
+    const used = new Set(arr.map(e => e.name));
+    let name = base, n = 2;
+    while (used.has(name)) name = base + ' ' + n++;
+    arr.push({ name, url });
+    return { added: true, list: arr, name };
+  }
+
+  function hostTaken(list, href) {
+    let host = '';
+    try { host = new URL(String(href || '').replace(/%s/g, '')).hostname.replace(/^www\./, ''); } catch (e) { return false; }
+    if (!host) return false;
+    return (Array.isArray(list) ? list : []).some(e => hostOf(String(e && e.url || '')) === host);
+  }
+
+  // 白名单里的「引擎域名」：当前引擎 + 各分组的域名并集。改引擎表就等于改白名单。
+  function engineHosts() {
+    if (hostCache) return hostCache;
+    const set = new Set();
+    const add = list => (Array.isArray(list) ? list : []).forEach(e => {
+      const h = hostOf(String(e && e.url || ''));
+      if (h) set.add(h);
+    });
+    add(cfg.engines);
+    (cfg.groups || []).forEach(g => add(g && g.engines));
+    hostCache = Array.from(set);
+    return hostCache;
+  }
+
   function parseHotkey(s) {
     const p = String(s || '').toLowerCase().split('+').map(x => x.trim()).filter(Boolean);
     return {
@@ -407,8 +646,11 @@
     return '';
   }
 
+  // 选择器要和 PKEYS / isSearchBox 的词表一致：曾经缺 kw/word/search，
+  // 服务端把值渲染好的 input[name=kw] 两边都进不去，页面明明有词却不弹。
   const INPUT_SEL = ['input[type=search]', 'input[name=q]', 'input[name=wd]', 'input[name=query]',
-    'input[name=keyword]', '#kw', 'input[placeholder*="搜索"]', 'input[placeholder*="search" i]'];
+    'input[name=keyword]', 'input[name=kw]', 'input[name=word]', 'input[name=search]',
+    '#kw', '#q', 'input[placeholder*="搜索"]', 'input[placeholder*="search" i]'];
 
   function fromInput() {
     const ae = document.activeElement;
@@ -416,7 +658,7 @@
     for (const s of INPUT_SEL) {
       let el;
       try { el = document.querySelector(s); } catch (e) { continue; }
-      if (el && el.value && el.value.trim()) return el.value.trim();
+      if (el && el.value && el.value.trim() && isSearchBox(el)) return el.value.trim();
     }
     return '';
   }
@@ -627,16 +869,163 @@
     }).join('');
   }
 
-  function refresh() {
+
+  /* ---- 陌生站点的询问条：只问一句，不挡路 ---- */
+  // 它是"竖栏的替代品"：同一角、同一种位置设置，只是更窄、只有两个动作。
+  function placeAsk() {
+    const el = $('#ask');
+    if (!el.classList.contains('on')) return;
+    const w = el.offsetWidth || 232, h = el.offsetHeight || 120;
+    const vw = window.innerWidth || 1024, vh = window.innerHeight || 768;
+    const ax = Math.max(0, vw - w - 2 * M), ay = Math.max(0, vh - h - 2 * M);
+    const p = cfg.pos;
+    let left, top;
+    if (p.m === 'right') { left = vw - w - M; top = M + p.y * ay; }
+    else if (p.m === 'left') { left = M; top = M + p.y * ay; }
+    else if (p.m === 'bottom') { left = M + p.x * ax; top = vh - h - M; }
+    else { left = M + p.x * ax; top = M + p.y * ay; }
+    el.style.left = Math.round(clamp(left, M, Math.max(M, vw - w - M))) + 'px';
+    el.style.top = Math.round(clamp(top, M, Math.max(M, vh - h - M))) + 'px';
+  }
+
+  // 两个来源：地址栏里正带着搜索词 → 那一个参数换成 %s；页面上的 GET 搜索表单 → action?name=%s
+  function findSearchForm() {
+    for (const sel of INPUT_SEL) {
+      let els;
+      try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+      for (const el of els) {
+        const form = el.form;
+        if (!form) continue;
+        const field = el.name || el.id;
+        if (!field) continue;
+        if (String(form.method || 'get').toLowerCase() === 'post') continue;
+        return { action: form.getAttribute('action') || '', method: 'get', field: field };
+      }
+    }
+    return null;
+  }
+
+  function siteName() {
+    const host = location.hostname.replace(/^www\./, '');
+    const q = detect();
+    let t = String(document.title || '').split(/[|｜\-–—_·:：]/)[0].trim();
+    if (!t || t.length > 16 || (q && t.includes(q))) t = host;   // 标题被搜索词污染了就用域名
+    return t || host || '当前站点';
+  }
+
+  // 认不出来返回 null（不是空串）——调用方据此决定这个选项要不要露出来
+  function guessEngine() {
+    const q = detect();
+    if (q) {
+      const url = guessFromUrl(location.href, q);
+      if (url) return { name: siteName(), url: url, via: 'url' };
+    }
+    const f = findSearchForm();
+    if (f) {
+      const url = guessFromForm(f.action, f.method, f.field, location.href);
+      if (url) return { name: siteName(), url: url, via: 'form' };
+    }
+    return null;
+  }
+
+  // 卡片窄，模板只显示能一眼认出来的部分
+  const shortUrl = u => String(u || '').replace(/^https?:\/\//i, '').replace(/^www\./, '').slice(0, 64);
+
+  function syncAskBtn() {
+    const box = $('#askEng'), row = $('#askEngRow'), btn = $('#askAdd');
+    if (!box || !row || !btn) return;
+    const on = !row.hidden && box.checked;
+    btn.textContent = on ? '加入并做成引擎' : '加入弹出列表';
+  }
+
+  function showAsk() {
+    const host = location.hostname.replace(/^www\./, '');
+    if (!host) return;                    // file:// 之类没有域名，问了也没东西可加
+    const el = $('#ask');
+    $('#askHost').textContent = host;
+
+    // 推不出搜索地址就别摆一个点了没用的勾选框
+    const g = guessEngine();
+    const row = $('#askEngRow'), box = $('#askEng');
+    box.checked = false;
+    if (g) {
+      const taken = hostTaken(cfg.engines, g.url);
+      box.checked = !taken;               // 已经有了就默认不勾，但仍可手动勾（想加别的路径）
+      $('#askEngTip').textContent = (taken ? '引擎表里已有：' : '') + shortUrl(g.url);
+      row.title = taken ? '这个站的搜索地址已经在引擎表里了' : '把这条加进引擎表，以后能直接在竖栏里选它';
+      row.hidden = false;
+    } else {
+      row.hidden = true;
+    }
+    syncAskBtn();
+
+    el.classList.add('on');
+    placeAsk();
+    // 刚加 .on 那一帧量到的宽度可能是旧值（甚至 0），下一帧再纠一次位置。
+    // jsdom / 老环境没有 rAF，退回 setTimeout —— 反正只是"稍后再量一次"。
+    (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn => setTimeout(fn, 0)))(placeAsk);
+  }
+
+  function hideAsk() {
+    const el = $('#ask');
+    if (el) el.classList.remove('on');
+  }
+
+  const askEngBox = $('#askEng');
+  if (askEngBox) askEngBox.addEventListener('change', syncAskBtn);
+
+  /* ---- 面板里的「显示范围」 ---- */
+  function renderScope() {
+    $$('#scopeRow .btn').forEach(b => b.classList.toggle('on', b.dataset.v === cfg.scope));
+    $('#scopeNote').textContent = cfg.scope === 'rules'
+      ? '只弹「弹出列表」里的站点，陌生站不问也不弹。'
+      : cfg.scope === 'ask'
+        ? '陌生站点第一次出现时只问一句，点「加入」才进「弹出列表」并自动弹。'
+        : '任何检测到搜索词的网页都自动弹，除「不默认弹出」里列出的站点。';
+    $('#ruleHint').textContent = '引擎与分组里共 ' + engineHosts().length + ' 个站点自动放行；规则只认域名，不认路径。';
+  }
+
+  // 面板里整份改写名单（用户在框里删掉一行就该真的删掉）
+  function commitRules(id, kind) {
+    const next = editRules(kind === 'allow' ? KEY_ALLOW : KEY_DENY,
+      () => String($(id).value || '').split('\n'));
+    $(id).value = next.join('\n');   // 回写成归一化后的样子，顺手把写错的清掉
+    renderScope();
+    refresh();
+    return next.length;
+  }
+
+  // 自动弹出该给什么反应。手动唤出（快捷键 / 菜单命令）不走这里。
+  function scopeVerdict() {
+    return scopeDecide({
+      host: location.hostname,
+      scope: cfg.scope,
+      allow: allow,
+      deny: deny,
+      engineHosts: engineHosts(),
+    });
+  }
+
+  // force = 手动唤出，压过所有名单（含黑名单）；缺省则按 show / ask / hide 三态走。
+  function refresh(force) {
     const q = detect();
     renderCats();   // 分组气泡跟配置走，与有没有搜索词无关
+    hideAsk();
     if (!q) { lastQ = ''; $('#bar').classList.remove('on'); return; }
-    renderBar(q);
-    if (!dismissed) {
-      $('#bar').classList.add('on');
-      applyPos();
-      if ($('#panel').classList.contains('on')) placePanel();
+
+    const v = force ? 'show' : scopeVerdict();
+    if (v !== 'show') {
+      lastQ = '';
+      $('#bar').classList.remove('on');
+      if (v === 'ask') showAsk();
+      return;
     }
+
+    renderBar(q);
+    if (dismissed) return;
+    $('#bar').classList.add('on');
+    applyPos();
+    if ($('#panel').classList.contains('on')) placePanel();
   }
 
   /* ================= 设置 ================= */
@@ -858,8 +1247,9 @@
 
   function exportCfg() {
     const json = JSON.stringify({
-      kind: 'config', v: 3, hotkey: cfg.hotkey, openNew: cfg.openNew, cats: cfg.cats, w: cfg.w,
+      kind: 'config', v: 4, hotkey: cfg.hotkey, openNew: cfg.openNew, cats: cfg.cats, w: cfg.w,
       pos: cfg.pos, presets: cfg.presets, groups: cfg.groups, engines: cfg.engines,
+      scope: cfg.scope, scopeAsked: cfg.scopeAsked, allow: allow, deny: deny,
     }, null, 2);
     $('#io').value = json;
     downloadJson('metasearch-config.json', json);
@@ -882,8 +1272,17 @@
 
   function writeConfig(o) {
     if (!o || !Array.isArray(o.engines)) return toast('这份 JSON 里没有 engines 数组');
-    cfg = normalize(o);
+    // 合并而不是整体替换：导入的配置未必带 scope/pos 这些字段，
+    // 直接丢给 normalize 会被补成默认值 —— 那等于"导入一份引擎表，顺手把显示范围重置了"。
+    cfg = normalize(Object.assign({}, cfg, o));
     save(cfg);
+    // 名单单独存：整份覆盖（导入就是要覆盖），也顺手把缺字段的旧配置补齐
+    if (Array.isArray(o.allow) || Array.isArray(o.deny)) {
+      rawSet(KEY_ALLOW, JSON.stringify(cleanRules(Array.isArray(o.allow) ? o.allow : allow)));
+      rawSet(KEY_DENY, JSON.stringify(cleanRules(Array.isArray(o.deny) ? o.deny : deny)));
+      allow = readRules(KEY_ALLOW);
+      deny = readRules(KEY_DENY);
+    }
     syncHk();
     $('#wv').textContent = cfg.w + 'px';
     $('#wr').value = cfg.w;
@@ -955,6 +1354,9 @@
     markPos();
     renderPresets();
     renderGroups();
+    $('#allowTa').value = allow.join('\n');
+    $('#denyTa').value = deny.join('\n');
+    renderScope();
     $('#panel').classList.add('on');
     placePanel();
   }
@@ -984,7 +1386,82 @@
     if (!el) return;
     const a = el.dataset.a;
 
-    if (a === 'hide') { dismissed = true; closePanel(); $('#bar').classList.remove('on'); return; }
+    if (a === 'scope') {
+      const v = el.dataset.v;
+      if (['ask', 'all', 'rules'].includes(v)) {
+        cfg.scope = v;
+        cfg.scopeAsked = true;                 // 主动选过，迁移逻辑不再覆盖它
+        save(cfg);
+        renderScope();
+        refresh();                             // 当前页不满足就立刻收回 / 立刻问
+        toast(v === 'ask' ? '陌生站点会先问一句要不要加入'
+          : v === 'rules' ? '只弹名单内的站点 · 引擎与分组里 ' + engineHosts().length + ' 个站点自动放行'
+          : '所有网页都自动弹出，不再询问');
+      }
+      return;
+    }
+
+    // 陌生站点的询问条
+    if (a === 'askAdd') {
+      const host = location.hostname.replace(/^www\./, '');
+      const row = $('#askEngRow');
+      const wantEng = !!(row && !row.hidden && $('#askEng').checked);
+      let note = '';
+
+      if (wantEng) {
+        const g = guessEngine();
+        if (g) {
+          const r = addEngineItem(cfg.engines, g);
+          if (r.added) {
+            cfg.engines = r.list;
+            hostCache = null;
+            $('#ta').value = serialize(cfg.engines);
+            note = '，并加为引擎「' + r.name + '」';
+          } else {
+            note = '（引擎表里已有这个站的搜索地址）';
+          }
+        }
+      }
+
+      if (host) {
+        dismissed = false;                     // 刚点了"加入"，当前页就该露出来
+        editRules(KEY_ALLOW, cur => cur.concat([host]));
+        // 同一站如果之前在"不默认弹出"里，现在应该撤销 —— 否则用户加了却没反应
+        if (hitAny(deny, host)) editRules(KEY_DENY, cur => cur.filter(r => !matchHost(host, r)));
+      }
+      save(cfg);
+      hideAsk();
+      refresh();
+      const blocked = scopeVerdict() !== 'show';
+      toast(blocked
+        ? host + ' 仍被「不默认弹出」里的通配规则挡住'
+        : '已加入弹出列表：' + host + note);
+      return;
+    }
+
+    if (a === 'askNo') {
+      const host = location.hostname.replace(/^www\./, '');
+      if (host) editRules(KEY_DENY, cur => cur.concat([host]));
+      hideAsk();
+      toast('已设为不自动弹（快捷键仍可唤出）');
+      return;
+    }
+
+    // 面板里「＋ 当前页」：把当前网页直接记成一条引擎
+    if (a === 'engHere') {
+      const g = guessEngine();
+      if (!g) return toast('看不出这个页面的搜索地址：先在站内搜一次，或页面要有 GET 搜索表单');
+      const r = addEngineItem(cfg.engines, g);
+      if (!r.added) return toast('引擎表里已有这条：' + shortUrl(g.url));
+      cfg.engines = r.list;
+      save(cfg);
+      $('#ta').value = serialize(cfg.engines);
+      refresh();                               // 引擎变了 → 竖栏分组、白名单都要重算
+      toast('已加入引擎「' + r.name + '」· ' + shortUrl(g.url));
+      return;
+    }
+
+    if (a === 'hide') { dismissed = true; hideAsk(); closePanel(); $('#bar').classList.remove('on'); return; }
     if (a === 'mode') {
       cfg.openNew = !cfg.openNew;
       save(cfg);
@@ -1062,6 +1539,10 @@
 
   $('#wr').addEventListener('input', e => setWidth(e.target.value));
 
+  // 名单框：失焦即生效，并把写错的规则当场清掉（回写成归一化后的样子）
+  $('#allowTa').addEventListener('change', () => commitRules('#allowTa', 'allow'));
+  $('#denyTa').addEventListener('change', () => commitRules('#denyTa', 'deny'));
+
   // 导入文件：有 engines 就整份写入，否则只当预设模板
   $('#impFile').addEventListener('change', e => {
     const f = e.target.files && e.target.files[0];
@@ -1092,6 +1573,7 @@
   window.addEventListener('hashchange', () => refresh());
   window.addEventListener('resize', () => {
     applyPos();
+    placeAsk();
     if ($('#panel').classList.contains('on')) placePanel();
   });
 
@@ -1100,6 +1582,7 @@
     // 正在给分组改名：键盘全交给那个可编辑元素（capture 阶段先放过，别抢 Esc）
     if (path.some(n => isEditing(n))) return;
     if (e.key === 'Escape') {
+      if ($('#ask').classList.contains('on')) { hideAsk(); return; }
       if ($('#panel').classList.contains('on')) { closePanel(); return; }
       if ($('#bar').classList.contains('on')) { dismissed = true; $('#bar').classList.remove('on'); }
       return;
@@ -1110,12 +1593,13 @@
     if (hk.alt !== e.altKey || hk.ctrl !== e.ctrlKey || hk.shift !== e.shiftKey || hk.meta !== e.metaKey) return;
     e.preventDefault(); e.stopPropagation();
     dismissed = false;
-    refresh();
+    refresh(true);   // 手动唤出：名单挡不住它
     if (!$('#bar').classList.contains('on')) toast('没读到搜索词：先在搜索框输入，或选中要搜的文字');
   }, true);
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('重新读取搜索词', () => { dismissed = false; refresh(); });
+    GM_registerMenuCommand('重新读取搜索词', () => { dismissed = false; refresh(true); });
+    GM_registerMenuCommand('在本页显示竖栏', () => { dismissed = false; refresh(true); hideAsk(); });
     GM_registerMenuCommand('引擎设置', openPanel);
   }
 

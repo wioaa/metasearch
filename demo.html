@@ -104,6 +104,13 @@
   };
   window.GM_setValue = function (k, v) { localStorage.setItem(k, v); };
   window.GM_registerMenuCommand = function () {};
+  // 演示页跑在 file:// 下，没有 hostname —— 默认档位「新站点先问」在这种页面上什么都不会显示。
+  // 预置一份「所有网页」的配置，只为让第一次双击就能直接看到竖栏。
+  try {
+    if (!localStorage.getItem('metasearch:cfg')) {
+      localStorage.setItem('metasearch:cfg', JSON.stringify({ scope: 'all', scopeAsked: true }));
+    }
+  } catch (e) {}
 </script>
 <script src="metasearch.user.js"></script>
 </body>

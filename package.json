@@ -1,0 +1,12 @@
+{
+  "name": "metasearch",
+  "version": "2.4.0",
+  "private": true,
+  "description": "MetaSearch 聚合搜索（油猴脚本）",
+  "scripts": {
+    "test": "node test/dom.test.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.0"
+  }
+}
