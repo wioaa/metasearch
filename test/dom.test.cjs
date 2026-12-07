@@ -486,6 +486,53 @@ function boot(url, html = '<body></body>', before, seed = { scope: 'all', scopeA
       b.win.localStorage.getItem('metasearch:cfg').slice(0, 120));
   }
 
+  /* ---------- 宿主挂载：换成 html、被清掉能补回、body 有 transform 也不偏 ---------- */
+  {
+    const b = boot('https://example.com/search?q=hello', '<body><p>正文</p></body>');
+    const h = b.doc.getElementById('metasearch-host');
+    t('宿主挂在 <html> 下而不是 body 里', h.parentNode === b.doc.documentElement,
+      h.parentNode && h.parentNode.nodeName);
+
+    // 整块换 body：宿主不该跟着消失
+    const nb = b.doc.createElement('body');
+    nb.innerHTML = '<input name="q" value="hello">';
+    b.doc.documentElement.replaceChild(nb, b.doc.body);
+    await sleep(30);
+    t('body 被整块替换后宿主还在', b.doc.getElementById('metasearch-host') === h && h.isConnected);
+    t('补挂之后竖栏仍然可用', b.$('#bar') && b.$('#q').textContent.includes('hello'));
+
+    // 重写 documentElement.innerHTML：连 <html> 的子节点都没了
+    b.doc.documentElement.innerHTML = '<head></head><body><input name="q" value="hello"></body>';
+    await sleep(30);
+    t('整棵 DOM 被重写后宿主补回来了',
+      b.doc.getElementById('metasearch-host') === h && h.isConnected);
+  }
+
+  /* ---------- 搜索词的另外几种写法 ---------- */
+  {
+    const wp = boot('https://blog.example/?s=hello');
+    t('WordPress 的 ?s= 也认', wp.$('#bar').classList.contains('on') && wp.$('#q').textContent.includes('hello'));
+
+    const up = boot('https://example.com/search?Q=hello');
+    t('参数名大写也认（?Q=hello）', up.$('#bar').classList.contains('on'));
+
+    const sh = boot('https://spa.example/result',
+      '<body><div id="box"></div></body>',
+      win => {
+        const r = win.document.getElementById('box').attachShadow({ mode: 'open' });
+        r.innerHTML = '<input name="q" value="hello">';
+      });
+    t('搜索框藏在 shadow root 里也能读到', sh.$('#bar').classList.contains('on'));
+  }
+
+  /* ---------- 手动唤出但没读到词：要说话，不能静默 ---------- */
+  {
+    const b = boot('https://example.com/none', '<body><p>没有搜索框</p></body>');
+    b.win.GM_registerMenuCommand = () => {};
+    b.hit('s', { altKey: true });
+    t('读不到词时给出提示', /没读到搜索词/.test(b.$('.toast').textContent), b.$('.toast').textContent);
+  }
+
   console.log('PASS ' + ok.length);
   ok.forEach(n => console.log('  ✓ ' + n));
   if (bad.length) {

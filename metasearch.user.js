@@ -2,7 +2,7 @@
 // @name         聚合搜索 MetaSearch
 // @name:en      MetaSearch - Quick Engine Switcher
 // @namespace    https://github.com/wioaa/metasearch
-// @version      2.4.0
+// @version      2.4.0A
 // @description  自动读取当前页面的搜索词（搜索框内容 / URL 参数），一键换成别的搜索引擎；竖栏可拖拽、靠边吸附，引擎按用途分组；陌生站点先问一句要不要自动出现，还能顺手把该站做成一条搜索引擎
 // @description:en Grab the query already typed on the page and re-run it on another engine. A draggable side rail that snaps to edges.
 // @author       wioaa
@@ -405,9 +405,11 @@
 `;
 
   /* ================= 挂载 ================= */
+  // 挂到 <html> 而不是 <body>：有站点整块替换 body（SPA 水合 / 跳转壳 / document.write），
+  // 挂在 body 上的节点会连根消失；body 上有 transform 时还会成为 position:fixed 的包含块，
+  // 竖栏跟着 body 一起偏移（实测 body 平移 60/80，竖栏也偏 60/80）。
   const host = document.createElement('div');
   host.id = 'metasearch-host';
-  (document.body || document.documentElement).appendChild(host);
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = HTML;
   try {
@@ -424,6 +426,46 @@
 
   const $ = (s, r = root) => r.querySelector(s);
   const $$ = (s, r = root) => Array.from(r.querySelectorAll(s));
+
+  // 页面清 DOM / 换 body / 重写 innerHTML 之后把宿主补回去（同一个节点，shadow 里的状态不丢）
+  let remounts = [];
+  let retryTimer = 0;
+  let watchedBody = null;
+  let mo = null;
+
+  function watchBody() {
+    if (!mo) return;
+    const b = document.body;
+    if (!b || b === watchedBody) return;
+    try { if (watchedBody) mo.unobserve(watchedBody); } catch (e) {}
+    watchedBody = b;
+    try { mo.observe(b, { childList: true }); } catch (e) {}
+  }
+
+  function ensureMounted() {
+    const p = document.documentElement || document.body;
+    if (!p) return false;
+    watchBody();
+    if (host.isConnected && host.parentNode === p) return false;
+    // 1 秒内最多补 5 次，别跟清 DOM 的页面拉锯；超了也要过一会儿再试，不能就此放弃
+    const now = Date.now();
+    remounts = remounts.filter(t => now - t < 1000);
+    if (remounts.length >= 5) {
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => ensureMounted(), 700);
+      return false;
+    }
+    remounts.push(now);
+    p.appendChild(host);
+    return true;
+  }
+
+  ensureMounted();
+  try {
+    mo = new MutationObserver(() => ensureMounted());
+    mo.observe(document.documentElement, { childList: true });
+    watchBody();
+  } catch (e) { mo = null; }
 
   let cfg = load();
   let dismissed = false;
@@ -619,7 +661,10 @@
 
   /* ================= 认搜索词 =================
      优先级：正在输入的搜索框 > URL 查询参数 > 页面上的搜索框 > 选中文字 */
-  const PKEYS = ['q', 'wd', 'keyword', 'query', 'search_query', 'kw', 'word', 'search'];
+  // s / text / key / k / _nkw 是 WordPress、Yandex、不少 CMS 和电商的写法，少一个就有一个站点点了没反应
+  const PKEYS = ['q', 'wd', 'keyword', 'query', 'search_query', 'kw', 'word', 'search',
+    's', 'text', 'key', 'k', '_nkw', 'searchword', 'searchtext'];
+  const NAME_RE = /^(q|wd|query|keyword|kw|word|search|s|key|_nkw|searchword|searchtext)$/i;
   const badQ = s => !s || s.length > 200 || /^\d{1,4}$/.test(s);
 
   function isSearchBox(el) {
@@ -627,8 +672,28 @@
     const t = (el.type || 'text').toLowerCase();
     if (t !== 'search' && t !== 'text') return false;
     return t === 'search'
-      || /^(q|wd|query|keyword|kw|word|search)$/i.test(el.name || '')
+      || NAME_RE.test(el.name || '')
       || /搜索|检索|search/i.test((el.placeholder || '') + (el.id || '') + (el.getAttribute('class') || ''));
+  }
+
+  // shadow root 里的元素 querySelector 穿不过去，只能在直查不到时递归下去。
+  // 一次收集所有 input 再判断，不按选择器逐个遍历（那样每条都要走一遍全文档）。
+  function deepInputs(budget) {
+    const out = [];
+    const roots = [document];
+    let seen = 0;
+    const cap = budget || 2000;
+    while (roots.length && seen < cap) {
+      const r = roots.shift();
+      try { for (const el of r.querySelectorAll('input')) { out.push(el); seen++; } } catch (e) {}
+      let nodes = [];
+      try { nodes = r.querySelectorAll('*'); } catch (e) { continue; }
+      for (const el of nodes) {
+        if (++seen > cap) break;
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return out;
   }
 
   function fromUrl() {
@@ -638,8 +703,13 @@
     for (const p of pools) {
       let sp;
       try { sp = new URLSearchParams(p); } catch (e) { continue; }
+      const low = new Map();
+      for (const [k, v] of sp) {
+        const lk = k.toLowerCase();
+        if (!low.has(lk)) low.set(lk, v);
+      }
       for (const k of PKEYS) {
-        const v = (sp.get(k) || '').trim();
+        const v = (low.get(k) || '').trim();
         if (!badQ(v)) return v;
       }
     }
@@ -650,16 +720,22 @@
   // 服务端把值渲染好的 input[name=kw] 两边都进不去，页面明明有词却不弹。
   const INPUT_SEL = ['input[type=search]', 'input[name=q]', 'input[name=wd]', 'input[name=query]',
     'input[name=keyword]', 'input[name=kw]', 'input[name=word]', 'input[name=search]',
-    '#kw', '#q', 'input[placeholder*="搜索"]', 'input[placeholder*="search" i]'];
+    'input[name=s]', 'input[name=key]', 'input[name=_nkw]', 'input[name=searchword]',
+    'input[name=searchtext]', '#kw', '#q', 'input[placeholder*="搜索"]', 'input[placeholder*="search" i]'];
+
+  const usable = el => !!(el && el.value && el.value.trim() && isSearchBox(el));
 
   function fromInput() {
     const ae = document.activeElement;
-    if (isSearchBox(ae) && ae.value.trim()) return ae.value.trim();
+    if (usable(ae)) return ae.value.trim();
     for (const s of INPUT_SEL) {
       let el;
       try { el = document.querySelector(s); } catch (e) { continue; }
-      if (el && el.value && el.value.trim() && isSearchBox(el)) return el.value.trim();
+      if (usable(el)) return el.value.trim();
     }
+    // 直查不到才付全量遍历的代价：搜索框藏在 shadow root 里的站点
+    const hit = deepInputs(2000).find(usable);
+    if (hit) return hit.value.trim();
     return '';
   }
 
@@ -890,18 +966,20 @@
 
   // 两个来源：地址栏里正带着搜索词 → 那一个参数换成 %s；页面上的 GET 搜索表单 → action?name=%s
   function findSearchForm() {
+    const pick = el => {
+      const form = el.form;
+      if (!form) return null;
+      const field = el.name || el.id;
+      if (!field) return null;
+      if (String(form.method || 'get').toLowerCase() === 'post') return null;
+      return { action: form.getAttribute('action') || '', method: 'get', field: field };
+    };
     for (const sel of INPUT_SEL) {
       let els;
       try { els = document.querySelectorAll(sel); } catch (e) { continue; }
-      for (const el of els) {
-        const form = el.form;
-        if (!form) continue;
-        const field = el.name || el.id;
-        if (!field) continue;
-        if (String(form.method || 'get').toLowerCase() === 'post') continue;
-        return { action: form.getAttribute('action') || '', method: 'get', field: field };
-      }
+      for (const el of els) { const r = pick(el); if (r) return r; }
     }
+    for (const el of deepInputs(2000)) { const r = pick(el); if (r) return r; }
     return null;
   }
 
@@ -1008,6 +1086,7 @@
 
   // force = 手动唤出，压过所有名单（含黑名单）；缺省则按 show / ask / hide 三态走。
   function refresh(force) {
+    ensureMounted();   // 页面可能把宿主清掉了（换 body / 重写 innerHTML），先补回来再渲染
     const q = detect();
     renderCats();   // 分组气泡跟配置走，与有没有搜索词无关
     hideAsk();
@@ -1597,9 +1676,16 @@
     if (!$('#bar').classList.contains('on')) toast('没读到搜索词：先在搜索框输入，或选中要搜的文字');
   }, true);
 
+  // 手动唤出读不到词时给一句提示：否则菜单点下去就是"什么都没发生"
+  const manualOpen = () => {
+    dismissed = false;
+    refresh(true);
+    if (!$('#bar').classList.contains('on')) toast('没读到搜索词：先在搜索框里输入，或选中文字再点一次');
+  };
+
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('重新读取搜索词', () => { dismissed = false; refresh(true); });
-    GM_registerMenuCommand('在本页显示竖栏', () => { dismissed = false; refresh(true); hideAsk(); });
+    GM_registerMenuCommand('重新读取搜索词', manualOpen);
+    GM_registerMenuCommand('在本页显示竖栏', () => { manualOpen(); hideAsk(); });
     GM_registerMenuCommand('引擎设置', openPanel);
   }
 
