@@ -342,6 +342,16 @@ npm test                   # = node test/dom.test.cjs
 
 ## 更新日志
 
+### 2.4.0A
+- 修：**部分站点唤不出竖栏**。三类成因都先在真浏览器复现过：
+  - 宿主挂在 `<body>` 下，站点整块替换 body 或重写 `documentElement.innerHTML` 时连根消失
+    → 改挂 `<html>`，并用 `MutationObserver` + `ensureMounted()` 补挂（1 秒限 5 次，超时再试）
+  - `body` 带 `transform` 时会成为 `position:fixed` 的包含块，竖栏跟着偏移
+    （实测 `translate(60px,80px)` 就偏 60/80，够把竖栏推出屏幕）→ 同上，挂 `<html>` 即可绕开
+  - 认不出搜索词：补 `?s=`（WordPress）/ `?text=` / `?key=` / `?_nkw` 等参数，参数名不分大小写；
+    搜索框藏在 open shadow root 里也能递归找到
+- 修：手动唤出但读不到搜索词时只静默失败 → 现在给一句提示
+
 ### 2.4.0
 - 新增**显示范围**（白名单制）：陌生站点第一次搜东西时只问一句「要不要加入弹出列表」，
   加入后才自动出现；不想被问的站会进「不默认弹出」，但 `Alt+S` 与菜单命令仍能临时叫出来
